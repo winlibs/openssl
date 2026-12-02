@@ -30,7 +30,16 @@ sub verify {
     run(app([@args]));
 }
 
-plan tests => 178;
+plan tests => 180;
+
+# Winlibs 3.0 defers relative CRL distribution point names until verification.
+# The matching distribution point is the sixteenth entry in both certificates.
+my @relative_crl = ("-no_check_time", "-crl_check", "-CRLfile",
+                    srctop_file(@certspath, "crldp-relative-crl.pem"));
+ok(verify("crldp-relative-16", "", ["root-cert"], [], @relative_crl),
+   "accept sixteen relative CRL distribution points");
+ok(!verify("crldp-relative-17", "", ["root-cert"], [], @relative_crl),
+   "reject a certificate above the relative distribution point limit");
 
 # Canonical success
 ok(verify("ee-cert", "sslserver", ["root-cert"], ["ca-cert"]),
