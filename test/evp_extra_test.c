@@ -5891,6 +5891,59 @@ err:
     return ret;
 }
 
+/* SIV authenticates AAD supplied before the payload in either direction. */
+static int test_aes_siv_late_aad(int idx)
+{
+    static const char *const names[] = {
+        "AES-128-SIV", "AES-192-SIV", "AES-256-SIV"
+    };
+    static const unsigned char aad[] = "header", msg[] = "payload";
+    unsigned char key[64] = { 7 }, ct[sizeof(msg)], pt[sizeof(msg)], tag[16];
+    EVP_CIPHER *cipher = EVP_CIPHER_fetch(NULL, names[idx / 2], NULL);
+    EVP_CIPHER_CTX *ctx = NULL;
+    unsigned long err;
+    int enc, len, ret = 0;
+
+    if (cipher == NULL)
+        return TEST_skip("AES-SIV cipher is not available");
+    if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new()))
+        goto end;
+    for (enc = 1; enc >= 0; enc--) {
+        if (!TEST_true(EVP_CipherInit_ex2(ctx, cipher, key, NULL, enc, NULL))
+            || (!enc && !TEST_true(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG,
+                            sizeof(tag), tag)))
+            || !TEST_true(EVP_CipherUpdate(ctx, NULL, &len, aad, sizeof(aad)))
+            || !TEST_true(EVP_CipherUpdate(ctx, enc ? ct : pt, &len,
+                enc ? msg : ct, sizeof(msg)))
+            || !TEST_int_eq(len, sizeof(msg)))
+            goto end;
+        if (enc) {
+            if (!TEST_true(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG,
+                    sizeof(tag), tag)))
+                goto end;
+        } else if (!TEST_mem_eq(pt, sizeof(pt), msg, sizeof(msg))) {
+            goto end;
+        }
+        ERR_clear_error();
+        if (idx % 2 == 0) {
+            if (!TEST_false(EVP_CipherUpdate(ctx, NULL, &len, aad, sizeof(aad))))
+                goto end;
+        } else if (!TEST_int_lt(EVP_Cipher(ctx, NULL, aad, sizeof(aad)), 0)) {
+            goto end;
+        }
+        err = ERR_get_error();
+        if (!TEST_int_eq(ERR_GET_LIB(err), ERR_LIB_PROV)
+            || !TEST_int_eq(ERR_GET_REASON(err), PROV_R_UPDATE_CALL_OUT_OF_ORDER)
+            || !TEST_true(EVP_CIPHER_CTX_reset(ctx)))
+            goto end;
+    }
+    ret = 1;
+end:
+    EVP_CIPHER_CTX_free(ctx);
+    EVP_CIPHER_free(cipher);
+    return ret;
+}
+
 static int test_invalid_ctx_for_digest(void)
 {
     int ret;
@@ -6755,6 +6808,7 @@ int setup_tests(void)
 
     /* Test case for CVE-2026-45446 */
     ADD_TEST(test_aes_siv_ctx_reuse);
+    ADD_ALL_TESTS(test_aes_siv_late_aad, 6);
 
     ADD_TEST(test_invalid_ctx_for_digest);
 
