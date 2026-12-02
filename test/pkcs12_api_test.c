@@ -10,8 +10,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #include "internal/nelem.h"
+#include "internal/safe_math.h"
 
 #include <openssl/pkcs12.h>
 #include <openssl/x509.h>
@@ -23,6 +25,8 @@
 
 static OSSL_LIB_CTX *testctx = NULL;
 static OSSL_PROVIDER *nullprov = NULL;
+
+OSSL_SAFE_MATH_SIGNED(int, int)
 
 static int test_null_args(void)
 {
@@ -132,6 +136,81 @@ err:
     X509_free(cert);
     OSSL_STACK_OF_X509_free(ca);
     return TEST_true(ret);
+}
+
+/*
+ * If appending an additional certificate to the CA stack fails,
+ * PKCS12_parse() should free its own allocated CA stack.
+ */
+static int pkcs12_parse_mfail_test(void)
+{
+    int ret;
+    PKCS12 *p12 = NULL;
+    STACK_OF(X509) *ca = NULL;
+
+    if (!TEST_ptr(p12 = PKCS12_load(in_file)))
+        return -1;
+
+    MFAIL_start();
+    ret = PKCS12_parse(p12, in_pass, NULL, NULL, &ca);
+    MFAIL_end();
+
+    if (ret == 0 && !TEST_ptr_null(ca))
+        ret = -1;
+
+    /*
+     * Only free the stack on success, since PKCS12_parse()
+     * should free its own allocated stack on failure.
+     */
+    if (ret == 1)
+        OSSL_STACK_OF_X509_free(ca);
+
+    PKCS12_free(p12);
+    return ret;
+}
+
+/*
+ * If appending an additional certificate to the CA stack fails,
+ * PKCS12_parse() should leave the original CA stack unmodified.
+ */
+static int pkcs12_parse_existing_ca_mfail_test(void)
+{
+    int i, ret = -1;
+    PKCS12 *p12 = NULL;
+    STACK_OF(X509) *ca = NULL, *initial_ca = NULL;
+    X509 *initial_certs[3] = { NULL };
+
+    if (!TEST_ptr(p12 = PKCS12_load(in_file))
+        || !TEST_ptr(ca = sk_X509_new_null()))
+        goto err;
+
+    for (i = 0; i < 3; i++) {
+        if (!TEST_ptr(initial_certs[i] = X509_new()))
+            goto err;
+
+        if (!TEST_true(sk_X509_push(ca, initial_certs[i]))) {
+            X509_free(initial_certs[i]);
+            goto err;
+        }
+    }
+    initial_ca = ca;
+
+    MFAIL_start();
+    ret = PKCS12_parse(p12, in_pass, NULL, NULL, &ca);
+    MFAIL_end();
+
+    if (ret == 0
+        && (!TEST_ptr_eq(ca, initial_ca)
+            || !TEST_int_eq(sk_X509_num(ca), 3)
+            || !TEST_ptr_eq(sk_X509_value(ca, 0), initial_certs[0])
+            || !TEST_ptr_eq(sk_X509_value(ca, 1), initial_certs[1])
+            || !TEST_ptr_eq(sk_X509_value(ca, 2), initial_certs[2])))
+        ret = -1;
+
+err:
+    PKCS12_free(p12);
+    OSSL_STACK_OF_X509_free(ca);
+    return ret;
 }
 
 static int pkcs12_create_cb(PKCS12_SAFEBAG *bag, void *cbarg)
@@ -309,6 +388,108 @@ err:
     return ret;
 }
 
+/* (INT_MAX - 2) / 2 is the largest asclen that does not overflow asclen * 2 + 2. */
+static int test_asc2uni_overflow(void)
+{
+    unsigned char *result = NULL;
+    int unilen = 0;
+    int ret = 0;
+
+    result = OPENSSL_asc2uni("A", (INT_MAX - 2) / 2 + 1, &result, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+
+    result = OPENSSL_asc2uni("A", (INT_MAX - 2) / 2 + 2, &result, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+
+    result = OPENSSL_asc2uni("A", INT_MAX, &result, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+
+    result = OPENSSL_asc2uni("", 0, &result, &unilen);
+    if (!TEST_ptr(result))
+        goto err;
+    if (!TEST_int_eq(unilen, 2))
+        goto err;
+
+    ret = 1;
+err:
+    OPENSSL_free(result);
+    return ret;
+}
+
+static int test_asc2uni_outputs(void)
+{
+    unsigned char *result = NULL;
+    unsigned char *out = (unsigned char *)0x1;
+    int unilen = -12345;
+    int ret = 0;
+
+    result = OPENSSL_asc2uni("A", INT_MAX, &out, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+    if (!TEST_ptr_eq(out, (unsigned char *)0x1))
+        goto err;
+    if (!TEST_int_eq(unilen, -12345))
+        goto err;
+
+    result = OPENSSL_asc2uni("", 0, &result, &unilen);
+    if (!TEST_ptr(result))
+        goto err;
+    if (!TEST_int_eq(unilen, 2))
+        goto err;
+    if (!TEST_mem_eq(result, 2, "\0\0", 2))
+        goto err;
+
+    ret = 1;
+err:
+    OPENSSL_free(result);
+    return ret;
+}
+
+static int test_asc2uni_strlen(void)
+{
+    static const unsigned char expected[] = { 0x00, 0x41, 0x00, 0x42, 0x00, 0x00 };
+    unsigned char *result = NULL;
+    int unilen = 0;
+    int ret = 0;
+
+    result = OPENSSL_asc2uni("AB", -1, &result, &unilen);
+    if (!TEST_ptr(result))
+        goto err;
+    if (!TEST_int_eq(unilen, 6))
+        goto err;
+    if (!TEST_mem_eq(result, 6, expected, sizeof(expected)))
+        goto err;
+
+    ret = 1;
+err:
+    OPENSSL_free(result);
+    return ret;
+}
+
+/*
+ * A BMPString of that size (about 2 GB) is too large to allocate in a test, so
+ * this checks the arithmetic through the safe_math helpers instead.
+ */
+static int test_safe_math_asc2uni_boundary(void)
+{
+    int err = 0;
+    int ulen;
+    int max_valid = (INT_MAX - 2) / 2;
+
+    ulen = safe_add_int(safe_mul_int(max_valid, 2, &err), 2, &err);
+    if (!TEST_false(err))
+        return 0;
+    if (!TEST_int_eq(ulen, max_valid * 2 + 2))
+        return 0;
+
+    err = 0;
+    ulen = safe_add_int(safe_mul_int(max_valid + 1, 2, &err), 2, &err);
+    return TEST_true(err);
+}
+
 int setup_tests(void)
 {
     OPTION_CHOICE o;
@@ -347,9 +528,15 @@ int setup_tests(void)
 
     ADD_TEST(test_null_args);
     ADD_TEST(pkcs12_parse_test);
+    ADD_MFAIL_NO_CHECK_TEST(pkcs12_parse_mfail_test);
+    ADD_MFAIL_NO_CHECK_TEST(pkcs12_parse_existing_ca_mfail_test);
     ADD_ALL_TESTS(pkcs12_create_ex2_test, 3);
     ADD_TEST(test_PKCS12_set_pbmac1_pbkdf2_saltlen_zero);
     ADD_TEST(test_PKCS12_set_pbmac1_pbkdf2_invalid_saltlen);
+    ADD_TEST(test_asc2uni_overflow);
+    ADD_TEST(test_asc2uni_outputs);
+    ADD_TEST(test_asc2uni_strlen);
+    ADD_TEST(test_safe_math_asc2uni_boundary);
     return 1;
 }
 

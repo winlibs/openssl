@@ -28,7 +28,7 @@
 #include "prov/securitycheck.h"
 #include "providers/implementations/keymgmt/keymgmtcommon.inc"
 #ifdef S390X_EC_ASM
-#include "s390x_arch.h"
+#include "arch/s390x_arch.h"
 #include <openssl/sha.h> /* For SHA512_DIGEST_LENGTH */
 #endif
 
@@ -449,7 +449,7 @@ static int ecx_set_params(void *key, const OSSL_PARAM params[])
             || !OSSL_PARAM_get_octet_string(p.pub, &buf, sizeof(ecxkey->pubkey),
                 NULL))
             return 0;
-        OPENSSL_clear_free(ecxkey->privkey, ecxkey->keylen);
+        OPENSSL_secure_clear_free(ecxkey->privkey, ecxkey->keylen);
         ecxkey->privkey = NULL;
         ecxkey->haspubkey = 1;
     }
@@ -1045,7 +1045,7 @@ MAKE_KEYMGMT_FUNCTIONS(ed25519)
 MAKE_KEYMGMT_FUNCTIONS(ed448)
 
 #ifdef S390X_EC_ASM
-#include "s390x_arch.h"
+#include "arch/s390x_arch.h"
 
 static void *s390x_ecx_keygen25519(struct ecx_gen_ctx *gctx)
 {

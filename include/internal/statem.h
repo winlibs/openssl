@@ -9,6 +9,11 @@
 #ifndef OSSL_INTERNAL_STATEM_H
 #define OSSL_INTERNAL_STATEM_H
 
+#include <stddef.h>
+
+#include <openssl/e_os2.h>
+#include <openssl/ssl.h>
+
 /*****************************************************************************
  *                                                                           *
  * These enums should be considered PRIVATE to the state machine. No         *
@@ -112,6 +117,15 @@ struct ossl_statem_st {
     OSSL_HANDSHAKE_STATE hand_state;
     /* The handshake state requested by an API call (e.g. HelloRequest) */
     OSSL_HANDSHAKE_STATE request_state;
+    /* The handshake state to resume after sending an ACK */
+    OSSL_HANDSHAKE_STATE deferred_ack_state;
+    /* The handshake state before receiving an ACK */
+    OSSL_HANDSHAKE_STATE pre_ack_hand_state;
+    /*
+     * The handshake state to continue to, once our own KeyUpdate is
+     * acknowledged and the ACK held back behind it has finally been sent
+     */
+    OSSL_HANDSHAKE_STATE deferred_key_update_state;
     ERROR_STATE error_state;
     int in_init;
     int read_state_first_init;
@@ -131,6 +145,8 @@ struct ossl_statem_st {
     ossl_statem_finish_mutate_handshake_cb finish_mutate_handshake_cb;
     void *mutatearg;
     unsigned int write_in_progress : 1;
+    /* Send an ACK for an already processed post-handshake message */
+    unsigned int ack_for_retransmit : 1;
 };
 typedef struct ossl_statem_st OSSL_STATEM;
 

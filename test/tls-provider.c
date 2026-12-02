@@ -198,8 +198,7 @@ static void xor_prov_free_key(const OSSL_DISPATCH *fns, void *key)
 }
 
 /*
- * We define 2 dummy TLS groups called "xorgroup" and "xorkemgroup" for test
- * purposes
+ * We define dummy TLS groups for test purposes
  */
 struct tls_group_st {
     unsigned int group_id; /* for "tls-group-id", see provider-base(7) */
@@ -218,8 +217,8 @@ static struct tls_group_st xor_group = {
     128, /* secbits */
     TLS1_2_VERSION, /* mintls */
     0, /* maxtls */
-    -1, /* mindtls */
-    -1, /* maxdtls */
+    DTLS1_3_VERSION, /* mindtls */
+    0, /* maxdtls */
     0 /* is_kem */
 };
 
@@ -230,8 +229,8 @@ static struct tls_group_st xor_kemgroup = {
     128, /* secbits */
     TLS1_3_VERSION, /* mintls */
     0, /* maxtls */
-    -1, /* mindtls */
-    -1, /* maxdtls */
+    DTLS1_3_VERSION, /* mindtls */
+    0, /* maxdtls */
     1 /* is_kem */
 };
 
@@ -275,6 +274,37 @@ static const OSSL_PARAM xor_kemgroup_params[] = {
     OSSL_PARAM_END
 };
 
+#define XORDISABLEDGROUP_NAME "xordisabledgroup"
+#define XORDISABLEDGROUP_NAME_INTERNAL "xordisabledgroup-int"
+static struct tls_group_st xor_disabledgroup = {
+    0, /* group_id, set by randomize_tls_alg_id() */
+    128, /* secbits */
+    -1, /* mintls */
+    -1, /* maxtls */
+    -1, /* mindtls */
+    -1, /* maxdtls */
+    0 /* is_kem */
+};
+
+static const OSSL_PARAM xor_disabledgroup_params[] = {
+    OSSL_PARAM_utf8_string(OSSL_CAPABILITY_TLS_GROUP_NAME,
+        XORDISABLEDGROUP_NAME, sizeof(XORDISABLEDGROUP_NAME)),
+    OSSL_PARAM_utf8_string(OSSL_CAPABILITY_TLS_GROUP_NAME_INTERNAL,
+        XORDISABLEDGROUP_NAME_INTERNAL,
+        sizeof(XORDISABLEDGROUP_NAME_INTERNAL)),
+    OSSL_PARAM_utf8_string(OSSL_CAPABILITY_TLS_GROUP_ALG, ALGORITHM,
+        sizeof(ALGORITHM)),
+    OSSL_PARAM_uint(OSSL_CAPABILITY_TLS_GROUP_ID, &xor_disabledgroup.group_id),
+    OSSL_PARAM_uint(OSSL_CAPABILITY_TLS_GROUP_SECURITY_BITS,
+        &xor_disabledgroup.secbits),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_GROUP_MIN_TLS, &xor_disabledgroup.mintls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_GROUP_MAX_TLS, &xor_disabledgroup.maxtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_GROUP_MIN_DTLS, &xor_disabledgroup.mindtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_GROUP_MAX_DTLS, &xor_disabledgroup.maxdtls),
+    OSSL_PARAM_uint(OSSL_CAPABILITY_TLS_GROUP_IS_KEM, &xor_disabledgroup.is_kem),
+    OSSL_PARAM_END
+};
+
 #define NUM_DUMMY_GROUPS 50
 static char *dummy_group_names[NUM_DUMMY_GROUPS];
 
@@ -286,6 +316,8 @@ struct tls_sigalg_st {
     unsigned int secbits;
     unsigned int mintls;
     unsigned int maxtls;
+    unsigned int mindtls;
+    unsigned int maxdtls;
 };
 
 #define XORSIGALG_NAME "xorhmacsig"
@@ -301,6 +333,8 @@ static struct tls_sigalg_st xor_sigalg = {
     128, /* secbits */
     TLS1_3_VERSION, /* mintls */
     0, /* maxtls */
+    DTLS1_3_VERSION, /* mindtls */
+    0, /* maxdtls */
 };
 
 static struct tls_sigalg_st xor_sigalg_hash = {
@@ -308,6 +342,8 @@ static struct tls_sigalg_st xor_sigalg_hash = {
     128, /* secbits */
     TLS1_3_VERSION, /* mintls */
     0, /* maxtls */
+    DTLS1_3_VERSION, /* mindtls */
+    0, /* maxdtls */
 };
 
 static struct tls_sigalg_st xor_sigalg12 = {
@@ -315,6 +351,8 @@ static struct tls_sigalg_st xor_sigalg12 = {
     128, /* secbits */
     TLS1_2_VERSION, /* mintls */
     TLS1_2_VERSION, /* maxtls */
+    DTLS1_2_VERSION, /* mindtls */
+    DTLS1_2_VERSION, /* maxdtls */
 };
 
 static const OSSL_PARAM xor_sig_nohash_params[] = {
@@ -333,6 +371,10 @@ static const OSSL_PARAM xor_sig_nohash_params[] = {
         &xor_sigalg.mintls),
     OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MAX_TLS,
         &xor_sigalg.maxtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MIN_DTLS,
+        &xor_sigalg.mindtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MAX_DTLS,
+        &xor_sigalg.maxdtls),
     OSSL_PARAM_END
 };
 
@@ -354,6 +396,10 @@ static const OSSL_PARAM xor_sig_hash_params[] = {
         &xor_sigalg_hash.mintls),
     OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MAX_TLS,
         &xor_sigalg_hash.maxtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MIN_DTLS,
+        &xor_sigalg_hash.mindtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MAX_DTLS,
+        &xor_sigalg_hash.maxdtls),
     OSSL_PARAM_END
 };
 
@@ -373,6 +419,10 @@ static const OSSL_PARAM xor_sig_12_params[] = {
         &xor_sigalg12.mintls),
     OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MAX_TLS,
         &xor_sigalg12.maxtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MIN_DTLS,
+        &xor_sigalg12.mindtls),
+    OSSL_PARAM_int(OSSL_CAPABILITY_TLS_SIGALG_MAX_DTLS,
+        &xor_sigalg12.maxdtls),
     OSSL_PARAM_END
 };
 
@@ -385,11 +435,12 @@ static int tls_prov_get_capabilities(void *provctx, const char *capability,
     const size_t dummy_name_max_size = strlen(dummy_base) + 3;
 
     if (strcmp(capability, "TLS-GROUP") == 0) {
-        /* Register our 2 groups */
+        /* Register our dummy groups */
         OPENSSL_assert(xor_group.group_id >= 65024
             && xor_group.group_id < 65279 - NUM_DUMMY_GROUPS);
         ret = cb(xor_group_params, arg);
         ret &= cb(xor_kemgroup_params, arg);
+        ret &= cb(xor_disabledgroup_params, arg);
 
         /*
          * Now register some dummy groups > GROUPLIST_INCREMENT (== 40) as defined
@@ -408,7 +459,7 @@ static int tls_prov_get_capabilities(void *provctx, const char *capability,
                 dummy_group_names[i] = OPENSSL_zalloc(dummy_name_max_size);
                 if (dummy_group_names[i] == NULL)
                     return 0;
-                BIO_snprintf(dummy_group_names[i],
+                snprintf(dummy_group_names[i],
                     dummy_name_max_size,
                     "%s%d", dummy_base, i);
             }
@@ -725,7 +776,7 @@ static int xor_key_up_ref(XORKEY *key)
 {
     int refcnt;
 
-    if (CRYPTO_UP_REF(&key->references, &refcnt) <= 0)
+    if (!CRYPTO_UP_REF(&key->references, &refcnt))
         return 0;
 
     assert(refcnt > 1);
@@ -1282,7 +1333,7 @@ static XORKEY *xor_key_from_pkcs8(const PKCS8_PRIV_KEY_INFO *p8inf,
         plen = 0;
     } else {
         p = ASN1_STRING_get0_data(oct);
-        plen = ASN1_STRING_length(oct);
+        plen = (int)ASN1_STRING_get_length(oct);
     }
 
     xork = xor_key_op(palg, p, plen, KEY_OP_PRIVATE,
@@ -2598,7 +2649,7 @@ static int xor_get_aid(unsigned char **oidbuf, const char *tls_name)
 
     aidlen = i2d_X509_ALGOR(algor, oidbuf);
     X509_ALGOR_free(algor);
-    return (aidlen);
+    return aidlen;
 }
 
 /*
@@ -3211,6 +3262,7 @@ int tls_provider_init(const OSSL_CORE_HANDLE *handle,
      */
     xor_group.group_id = randomize_tls_alg_id(libctx);
     xor_kemgroup.group_id = randomize_tls_alg_id(libctx);
+    xor_disabledgroup.group_id = randomize_tls_alg_id(libctx);
     xor_sigalg.code_point = randomize_tls_alg_id(libctx);
     xor_sigalg_hash.code_point = randomize_tls_alg_id(libctx);
 

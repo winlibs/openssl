@@ -478,6 +478,9 @@ void ossl_quic_tx_packetiser_set_validated(OSSL_QUIC_TX_PACKETISER *txp)
  * `SIZE_MAX - 1`. If the current unvalidated credit is already `SIZE_MAX`,
  * the function does nothing.
  *
+ * Credit and consumption are both measured in UDP payload bytes (RFC 9000
+ * s. 8.1), so callers credit whole received datagrams.
+ *
  * @param txp    A pointer to the OSSL_QUIC_TX_PACKETISER structure to update.
  * @param credit The amount of credit to add, multiplied by 3.
  */
@@ -520,19 +523,19 @@ void ossl_quic_tx_packetiser_consume_unvalidated_credit(OSSL_QUIC_TX_PACKETISER 
  * Checks if the QUIC TX packetiser has sufficient unvalidated credit.
  *
  * This function determines whether the unvalidated credit of the specified
- * QUIC TX packetiser exceeds the required credit value (`req_credit`).
- * If the unvalidated credit is greater than `req_credit`, the function
+ * QUIC TX packetiser is at least the required credit value (`req_credit`).
+ * If the unvalidated credit is at least `req_credit`, the function
  * returns 1 (true); otherwise, it returns 0 (false).
  *
  * @param txp        A pointer to the OSSL_QUIC_TX_PACKETISER structure to check.
  * @param req_credit The required credit value to compare against.
  *
- * @return 1 if the unvalidated credit exceeds `req_credit`, 0 otherwise.
+ * @return 1 if the unvalidated credit is at least `req_credit`, 0 otherwise.
  */
 int ossl_quic_tx_packetiser_check_unvalidated_credit(OSSL_QUIC_TX_PACKETISER *txp,
     size_t req_credit)
 {
-    return (txp->unvalidated_credit > req_credit);
+    return (txp->unvalidated_credit >= req_credit);
 }
 
 OSSL_QUIC_TX_PACKETISER *ossl_quic_tx_packetiser_new(const OSSL_QUIC_TX_PACKETISER_ARGS *args)
@@ -706,6 +709,18 @@ int ossl_quic_tx_packetiser_set_peer(OSSL_QUIC_TX_PACKETISER *txp,
     }
 
     return BIO_ADDR_copy(&txp->args.peer, peer);
+}
+
+int ossl_quic_tx_packetiser_set_ack_delay_exponent(OSSL_QUIC_TX_PACKETISER *txp,
+    uint32_t exp)
+{
+    if (exp > QUIC_MAX_ACK_DELAY_EXP) {
+        ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
+        return 0;
+    }
+
+    txp->args.ack_delay_exponent = exp;
+    return 1;
 }
 
 void ossl_quic_tx_packetiser_set_ack_tx_cb(OSSL_QUIC_TX_PACKETISER *txp,
@@ -990,12 +1005,21 @@ int ossl_quic_tx_packetiser_generate(OSSL_QUIC_TX_PACKETISER *txp,
             /* Nothing was generated for this EL, so skip. */
             continue;
 
+        /*
+         * The RFC 9000 s. 8.1 limit applies to bytes sent on the wire, so the
+         * packet overhead (header, PN, AEAD tag) is charged along with the
+         * payload. Without a padding pass pkt_overhead is still the
+         * pre-generation estimate, which can only overstate the charge.
+         */
         if (!ossl_quic_tx_packetiser_check_unvalidated_credit(txp,
-                pkt[enc_level].h.bytes_appended)) {
+                pkt[enc_level].h.bytes_appended
+                    + pkt[enc_level].geom.pkt_overhead)) {
             res = TXP_ERR_SPACE;
             goto out;
         }
-        ossl_quic_tx_packetiser_consume_unvalidated_credit(txp, pkt[enc_level].h.bytes_appended);
+        ossl_quic_tx_packetiser_consume_unvalidated_credit(txp,
+            pkt[enc_level].h.bytes_appended
+                + pkt[enc_level].geom.pkt_overhead);
 
         rc = txp_pkt_commit(txp, &pkt[enc_level], archetype,
             &txpim_pkt_reffed);
@@ -1465,7 +1489,7 @@ static int txp_should_try_staging(OSSL_QUIC_TX_PACKETISER *txp,
      * This is not a major concern for clients, since if a client has a 1-RTT EL
      * provisioned the server is guaranteed to also have a 1-RTT EL provisioned.
      *
-     * TODO(QUIC FUTURE): Revisit this when when have reached a decision on how
+     * TODO(QUIC FUTURE): Revisit this when we have reached a decision on how
      * best to implement this
      */
     if (*conn_close_enc_level > enc_level

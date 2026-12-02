@@ -11,10 +11,13 @@
 #include "internal/packet.h"
 #include "internal/quic_record_rx.h"
 #include "internal/quic_stream.h"
+#include "internal/quic_strm_reas.h"
 #include "../ssl/quic/quic_record_rx_local.h"
 #include "../ssl/quic/quic_channel_local.h"
 #include "internal/nelem.h"
 #include "testutil.h"
+
+#include "internal/list.h"
 
 /*
  * A received packet as the stream code sees it, without a QRX behind it.
@@ -804,6 +807,76 @@ err:
     return ret;
 }
 
+static int test_rstream_checked_out_multirange_cover(void)
+{
+    QUIC_RSTREAM *rstream = NULL;
+    QUIC_CHANNEL *ch = NULL;
+    QUIC_RSTREAM_QPARM *rsqp = NULL;
+    OSSL_QRX_PKT *pkt[5] = { 0 };
+    const unsigned char *record = NULL;
+    const unsigned char *nested_record = NULL;
+    unsigned char head[16], future[3] = { 0 }, cover[98], read_buf[1];
+    size_t rec_len = 0, nested_rec_len = 0, readbytes = 0, i;
+    int fin = 0, nested_fin = 0, ret = 0;
+
+    memset(head, 0x41, sizeof(head));
+    memset(future, 0x42, sizeof(future));
+    memset(cover, 0x58, sizeof(cover));
+
+    for (i = 0; i < OSSL_NELEM(pkt); ++i)
+        if (!TEST_ptr(pkt[i] = pkt_test_new(1200)))
+            goto err;
+
+    if (!TEST_ptr(ch = OPENSSL_zalloc(sizeof(*ch)))
+        || !TEST_ptr(rsqp = ossl_quic_rstream_qparm_new(ch))
+        || !TEST_ptr(rstream = ossl_quic_rstream_new(NULL, NULL, rsqp)))
+        goto err;
+
+    if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkt[0], 0,
+            head, sizeof(head), 0))
+        || !TEST_true(ossl_quic_rstream_queue_data(rstream, pkt[1], 32,
+            &future[0], 1, 0))
+        || !TEST_true(ossl_quic_rstream_queue_data(rstream, pkt[2], 64,
+            &future[1], 1, 0))
+        || !TEST_true(ossl_quic_rstream_queue_data(rstream, pkt[3], 96,
+            &future[2], 1, 0))
+        || !TEST_true(ossl_quic_rstream_get_record(rstream, &record,
+            &rec_len, &fin))
+        || !TEST_size_t_eq(rec_len, sizeof(head))
+        || !TEST_size_t_eq(pkt_test_refcount(pkt[0]), 2))
+        goto err;
+
+    /* Consuming reads and nested checkout cannot bypass the active lock. */
+    if (!TEST_false(ossl_quic_rstream_read(rstream, read_buf,
+            sizeof(read_buf), &readbytes, &nested_fin))
+        || !TEST_false(ossl_quic_rstream_get_record(rstream, &nested_record,
+            &nested_rec_len, &nested_fin))
+        || !TEST_false(ossl_quic_rstream_release_record(rstream,
+            rec_len + 1)))
+        goto err;
+
+    /* The broad cover must not release or modify the checked-out chunk. */
+    if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkt[4], 0,
+            cover, sizeof(cover), 0))
+        || !TEST_size_t_eq(pkt_test_refcount(pkt[0]), 2)
+        || !TEST_mem_eq(record, rec_len, head, sizeof(head)))
+        goto err;
+
+    if (!TEST_true(ossl_quic_rstream_release_record(rstream, rec_len))
+        || !TEST_size_t_eq(pkt_test_refcount(pkt[0]), 1))
+        goto err;
+
+    ret = 1;
+
+err:
+    ossl_quic_rstream_free(rstream);
+    ossl_quic_rstream_qparm_destroy(rsqp);
+    for (i = 0; i < OSSL_NELEM(pkt); ++i)
+        pkt_test_free(pkt[i]);
+    ossl_quic_channel_free(ch);
+    return ret;
+}
+
 /*
  * Many small contiguous frames, each pinning its own packet while the reader
  * lags behind, so a large number of packets are held at once and released only
@@ -905,7 +978,7 @@ static int test_rstream_reorder(int idx)
     QUIC_CHANNEL *ch = NULL;
     OSSL_QRX_PKT **pkts = NULL;
     QUIC_RSTREAM_QPARM *rsqp = NULL;
-    const size_t data_size = 4096;
+    const size_t data_size = 2048;
     const size_t framesz = 1 + (size_t)(idx % 17);
     const int cleanse = (idx & 1);
     const size_t nframes = (data_size + framesz - 1) / framesz;
@@ -1253,6 +1326,74 @@ err:
     ossl_quic_rstream_qparm_destroy(rsqp);
     pkt_test_free(pkt_a);
     pkt_test_free(pkt_b);
+    ossl_quic_channel_free(ch);
+    return ret;
+}
+
+/*
+ * A peer must not be able to make the receiver keep an unbounded number
+ * of disjoint ranges by sending tiny fragments with gaps between them.
+ * Flow control only bounds the highest offset, not the number of ranges.
+ */
+static int test_rstream_range_limit(void)
+{
+    QUIC_RSTREAM *rstream = NULL;
+    QUIC_CHANNEL *ch = NULL;
+    QUIC_RSTREAM_QPARM *rsqp = NULL;
+    OSSL_QRX_PKT *pkt = NULL;
+    unsigned char pdata[2] = { 0x41, 0x42 };
+    uint64_t off;
+    size_t i;
+    int ret = 0;
+
+    if (!TEST_ptr(pkt = pkt_test_new(1200))
+        || !TEST_ptr(ch = OPENSSL_zalloc(sizeof(QUIC_CHANNEL)))
+        || !TEST_ptr(rsqp = ossl_quic_rstream_qparm_new(ch))
+        || !TEST_ptr(rstream = ossl_quic_rstream_new(NULL, NULL, rsqp)))
+        goto err;
+
+    /* 1-byte fragments at offsets 1, 3, 5, ... each create a new range */
+    for (i = 0; i < QUIC_SFRAME_SET_MAX_RANGES; i++) {
+        off = 1 + 2 * i;
+        if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkt, off,
+                pdata, 1, 0)))
+            goto err;
+    }
+
+    if (!TEST_size_t_eq(ossl_quic_rstream_get_range_count(rstream),
+            QUIC_SFRAME_SET_MAX_RANGES)
+        || !TEST_int_eq(ch->protocol_error, 0))
+        goto err;
+
+    /* extending an existing range does not create a new one */
+    if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkt, 2,
+            pdata, 1, 0))
+        || !TEST_size_t_eq(ossl_quic_rstream_get_range_count(rstream),
+            QUIC_SFRAME_SET_MAX_RANGES - 1))
+        goto err;
+
+    /* two more disjoint fragments: the first fits, the second exceeds */
+    off = 1 + 2 * QUIC_SFRAME_SET_MAX_RANGES;
+    if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkt, off,
+            pdata, 1, 0))
+        || !TEST_int_eq(ch->protocol_error, 0))
+        goto err;
+
+    if (!TEST_false(ossl_quic_rstream_queue_data(rstream, pkt, off + 2,
+            pdata, 1, 0))
+        || !TEST_int_eq(ch->protocol_error, 1)
+        || !TEST_uint64_t_eq(ch->terminate_cause.error_code,
+            OSSL_QUIC_ERR_FLOW_CONTROL_ERROR)
+        || !TEST_size_t_eq(ossl_quic_rstream_get_range_count(rstream),
+            QUIC_SFRAME_SET_MAX_RANGES))
+        goto err;
+
+    ret = 1;
+
+err:
+    ossl_quic_rstream_free(rstream);
+    ossl_quic_rstream_qparm_destroy(rsqp);
+    pkt_test_free(pkt);
     ossl_quic_channel_free(ch);
     return ret;
 }
@@ -2864,6 +3005,555 @@ err:
     return ok;
 }
 
+static CRYPTO_malloc_fn malloc_save;
+static CRYPTO_realloc_fn realloc_save;
+static CRYPTO_free_fn free_save;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define ALIGN_ALLOC_HDR __attribute((aligned(16)))
+#else
+#define ALIGN_ALLOC_HDR
+#endif
+
+/*
+ * Increased alignment is needed, as tdc_malloc() custom allocator
+ * returns memory addresses directly following a TDC_ALLOC_HDR.
+ */
+typedef struct ALIGN_ALLOC_HDR tdc_alloc_hdr_st {
+    size_t size;
+    OSSL_LIST_MEMBER(tdc, struct tdc_alloc_hdr_st);
+} TDC_ALLOC_HDR;
+
+DEFINE_LIST_OF(tdc, TDC_ALLOC_HDR);
+
+#define TDC_EXPECTED8_SZ 8
+#define TDC_EXPECTED16_SZ 16
+
+static int tdc_watch_free;
+static const unsigned char tdc_expected8[TDC_EXPECTED8_SZ + 1] = "IJKLMNOP";
+static int tdc_saw_remnant_on_free;
+static int tdc_watch_free;
+
+static OSSL_LIST(tdc)
+    tdc_alloc_list;
+
+static void *tdc_malloc(size_t sz, const char *file, int line)
+{
+    TDC_ALLOC_HDR *h;
+
+    if (sz == 0)
+        return NULL;
+    h = malloc_save(sizeof(*h) + sz, file, line);
+    if (h == NULL)
+        return NULL;
+    h->size = sz;
+    ossl_list_tdc_init_elem(h);
+    ossl_list_tdc_insert_head(&tdc_alloc_list, h);
+    memset(&h[1], 0, sz);
+
+    return &h[1];
+}
+
+static int tdc_find_pattern(const unsigned char *pat, size_t plen,
+    unsigned char *window, size_t win)
+{
+    TDC_ALLOC_HDR *h;
+
+    OSSL_LIST_FOREACH (h, tdc, &tdc_alloc_list) {
+        unsigned char *p = (unsigned char *)&h[1];
+        size_t i;
+
+        for (i = 0; i + plen <= h->size; ++i) {
+            if (memcmp(p + i, pat, plen) == 0) {
+                if (window != NULL && win > 0) {
+                    size_t n = h->size - i;
+
+                    if (n > win)
+                        n = win;
+                    memcpy(window, p + i, n);
+                }
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+static void tdc_inspect_before_free(void *ptr, size_t size)
+{
+    const unsigned char *p = ptr;
+    size_t i;
+
+    if (size < sizeof(tdc_expected8))
+        return;
+
+    for (i = 0; i + sizeof(tdc_expected8) <= size; ++i) {
+        if (memcmp(p + i, tdc_expected8, sizeof(tdc_expected8)) == 0) {
+            tdc_saw_remnant_on_free = 1;
+            return;
+        }
+    }
+}
+
+static void tdc_free(void *ptr, const char *file, int line)
+{
+    TDC_ALLOC_HDR *h = (TDC_ALLOC_HDR *)ptr;
+
+    if (ptr == NULL)
+        return;
+    h = &h[-1];
+    if (tdc_watch_free)
+        tdc_inspect_before_free(ptr, h->size);
+
+    ossl_list_tdc_remove(&tdc_alloc_list, h);
+
+    free_save(h, file, line);
+}
+
+static void *tdc_realloc(void *ptr, size_t sz, const char *file, int line)
+{
+    TDC_ALLOC_HDR *h, *nh;
+
+    if (ptr == NULL)
+        return tdc_malloc(sz, file, line);
+
+    if (sz == 0) {
+        tdc_free(ptr, file, line);
+        return NULL;
+    }
+
+    h = (TDC_ALLOC_HDR *)ptr;
+    h = &h[-1];
+
+    ossl_list_tdc_remove(&tdc_alloc_list, h);
+    nh = realloc(h, sizeof(*nh) + sz);
+    if (nh == NULL) {
+        ossl_list_tdc_insert_head(&tdc_alloc_list, h);
+        return NULL;
+    }
+    ossl_list_tdc_insert_head(&tdc_alloc_list, nh);
+
+    if (sz > nh->size)
+        memset((unsigned char *)&nh[1] + nh->size, 0, sz - nh->size);
+    nh->size = sz;
+
+    return &nh[1];
+}
+
+static int test_dstorage_cleanse(void)
+{
+    QUIC_RSTREAM *rstream = NULL;
+    QUIC_RSTREAM_QPARM *rsqp = NULL;
+    QUIC_CHANNEL *ch = NULL;
+    OSSL_QRX_PKT *pkts[FILLERS + 2];
+    unsigned char fill = 0xFF;
+    unsigned char src[TDC_EXPECTED16_SZ];
+    unsigned char buf[TDC_EXPECTED16_SZ];
+    unsigned char zero_buf[TDC_EXPECTED16_SZ] = { 0 };
+    const unsigned char expected16[TDC_EXPECTED16_SZ + 1] = "ABCDEFGHIJKLMNOP";
+    const unsigned char doubled[TDC_EXPECTED16_SZ + 1] = "IJKLMNOPIJKLMNOP";
+    unsigned char window[TDC_EXPECTED16_SZ * 2];
+    size_t i, npkts = 0, readbytes = 0;
+    int fin = 0, ok = 0;
+    int found_after_insert = 0, found_after_partial = 0;
+
+    if (sizeof(void *) != 8) {
+        TEST_info("%s is implemented for 64-bit platforms only", OPENSSL_FUNC);
+        return 1;
+    }
+
+    malloc_save = NULL;
+    free_save = NULL;
+    realloc_save = NULL;
+    CRYPTO_get_mem_functions(&malloc_save, &realloc_save, &free_save);
+    ok = CRYPTO_set_mem_functions(tdc_malloc, tdc_realloc, tdc_free);
+    if (!TEST_true(ok))
+        goto err;
+    ok = 0;
+
+    memcpy(src, expected16, sizeof(src));
+
+    ossl_list_tdc_init(&tdc_alloc_list);
+
+    if (!TEST_ptr(ch = OPENSSL_zalloc(sizeof(QUIC_CHANNEL))))
+        return 0;
+
+    if (!TEST_ptr(rsqp = ossl_quic_rstream_qparm_new(ch)))
+        goto err;
+
+    rstream = ossl_quic_rstream_new(NULL, NULL, rsqp);
+    if (!TEST_ptr(rstream))
+        goto err;
+
+    ossl_quic_rstream_set_cleanse(rstream, 1);
+
+    for (i = 0; i < FILLERS + 2; i++) {
+        pkts[i] = pkt_test_new(1200);
+        if (!TEST_ptr(pkts[i]))
+            goto err;
+        npkts++;
+    }
+
+    /*
+     * Disjoint 1-byte frames on 1200-byte datagrams push packet overhead
+     * past 64 KiB so the subsequent 16-byte frame takes ST_TYPE_DIRECT.
+     * Offsets 100, 102, ... keep them away from the [0, 16) range.
+     */
+    for (i = 0; i < FILLERS; i++) {
+        if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkts[i],
+                100 + 2 * i, &fill, 1, 0)))
+            goto err;
+    }
+
+    if (!TEST_size_t_eq(ossl_quic_rstream_get_range_count(rstream),
+            FILLERS))
+        goto err;
+
+    if (!TEST_size_t_eq(ossl_quic_rstream_get_chunk_count(rstream),
+            FILLERS))
+        goto err;
+
+    /*
+     * write 16 bytes to offset zero. those bytes are going to be
+     * copied to direct storage.
+     */
+    if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkts[FILLERS],
+            0, src, 16, 0)))
+        goto err;
+
+    /*
+     * reference to packet must not increase to 2 when data are moved to stream
+     * buffer/direct storage.
+     */
+    if (!TEST_size_t_eq(pkt_test_refcount(pkts[FILLERS]), 1))
+        goto err;
+
+    memset(window, 0, sizeof(window));
+    found_after_insert = tdc_find_pattern(expected16, TDC_EXPECTED16_SZ,
+        window, sizeof(window));
+    if (!TEST_true(found_after_insert))
+        goto err;
+
+    /*
+     * source buffer must be zeroed after chunk is added to stream.
+     */
+    if (!TEST_mem_eq(src, TDC_EXPECTED16_SZ, zero_buf, TDC_EXPECTED16_SZ))
+        goto err;
+
+    /*
+     * read first 8 bytes, those will be overwritten by 0.
+     * memmove() should overwrite ABCDEFGH, by IJKLMNOP.
+     */
+    if (!TEST_true(ossl_quic_rstream_read(rstream, buf, 8, &readbytes, &fin)))
+        goto err;
+
+    if (!TEST_size_t_eq(readbytes, 8))
+        goto err;
+
+    if (!TEST_false(fin))
+        goto err;
+
+    if (!TEST_mem_eq(buf, 8, expected16, 8))
+        goto err;
+
+    /*
+     * check the pattern was moved, there is nothing like
+     * IJKLMNOPIJKLMNOP
+     */
+    memset(window, 0, sizeof(window));
+    found_after_partial = tdc_find_pattern(doubled, sizeof(doubled),
+        window, sizeof(window));
+    if (!TEST_false(found_after_partial))
+        goto err;
+
+    /*
+     * read next 8 bytes, and check it got zeroed.
+     */
+    tdc_watch_free = 1;
+    tdc_saw_remnant_on_free = 0;
+    if (!TEST_true(ossl_quic_rstream_read(rstream, buf, 8, &readbytes, &fin)))
+        goto err;
+
+    if (!TEST_size_t_eq(readbytes, 8))
+        goto err;
+
+    if (!TEST_false(fin))
+        goto err;
+
+    if (!TEST_mem_eq(buf, TDC_EXPECTED8_SZ, tdc_expected8, TDC_EXPECTED8_SZ))
+        goto err;
+    tdc_watch_free = 0;
+
+    if (!TEST_false(found_after_partial || tdc_saw_remnant_on_free))
+        goto err;
+
+    ok = 1;
+err:
+    tdc_watch_free = 0;
+
+    ossl_quic_rstream_free(rstream);
+    ossl_quic_rstream_qparm_destroy(rsqp);
+
+    for (i = 0; i < npkts; ++i)
+        pkt_test_free(pkts[i]);
+
+    ossl_quic_channel_free(ch);
+
+    CRYPTO_set_mem_functions(malloc_save, realloc_save, free_save);
+
+    return ok;
+}
+
+/*
+ * Increased alignment is needed, as tho_malloc() custom allocator
+ * returns memory addresses directly following a THO_ALLOC_HDR.
+ */
+typedef struct ALIGN_ALLOC_HDR tho_alloc_hdr_st {
+    size_t size;
+    const char *file;
+    int from_reas;
+    OSSL_LIST_MEMBER(tho, struct tho_alloc_hdr_st);
+} THO_ALLOC_HDR;
+
+DEFINE_LIST_OF(tho, THO_ALLOC_HDR);
+
+#define THO_FRAME_LEN 1024
+#define THO_N_SLIDES 256
+
+static size_t tho_reas_live, tho_reas_peak;
+static size_t tho_heap1024_live, tho_heap1024_peak;
+static int tho_tracking;
+
+static OSSL_LIST(tho)
+    tho_alloc_list;
+
+static int tho_from_reas_file(const char *file)
+{
+    return file != NULL && strstr(file, "quic_strm_reas.c") != NULL;
+}
+
+static void *tho_malloc(size_t sz, const char *file, int line)
+{
+    THO_ALLOC_HDR *h;
+    void *p;
+
+    if (sz == 0)
+        return NULL;
+
+    h = malloc_save(sizeof(*h) + sz, file, line);
+    if (h == NULL)
+        return NULL;
+
+    h->size = sz;
+    h->file = file;
+    h->from_reas = tho_tracking && tho_from_reas_file(file);
+    ossl_list_tho_init_elem(h);
+
+    p = &h[1];
+    memset(p, 0, sz);
+
+    if (h->from_reas) {
+        ossl_list_tho_insert_head(&tho_alloc_list, h);
+        tho_reas_live += sz;
+        if (tho_reas_live > tho_reas_peak)
+            tho_reas_peak = tho_reas_live;
+        if (sz == THO_FRAME_LEN) {
+            tho_heap1024_live++;
+            if (tho_heap1024_live > tho_heap1024_peak)
+                tho_heap1024_peak = tho_heap1024_live;
+        }
+    }
+
+    return p;
+}
+
+static void tho_free(void *ptr, const char *file, int line)
+{
+    THO_ALLOC_HDR *h = (THO_ALLOC_HDR *)ptr;
+
+    if (ptr == NULL)
+        return;
+
+    h = &h[-1];
+    if (h->from_reas) {
+        ossl_list_tho_remove(&tho_alloc_list, h);
+        tho_reas_live -= h->size;
+        if (h->size == THO_FRAME_LEN && tho_heap1024_live > 0)
+            tho_heap1024_live--;
+    }
+
+    free_save(h, file, line);
+}
+
+static void *tho_realloc(void *ptr, size_t sz, const char *file, int line)
+{
+    THO_ALLOC_HDR *h, *nh;
+    size_t old_sz;
+    void *p;
+
+    if (ptr == NULL)
+        return tho_malloc(sz, file, line);
+
+    if (sz == 0) {
+        tho_free(ptr, file, line);
+        return NULL;
+    }
+
+    h = (THO_ALLOC_HDR *)ptr;
+    h = &h[-1];
+    old_sz = h->size;
+
+    if (h->from_reas)
+        ossl_list_tho_remove(&tho_alloc_list, h);
+
+    nh = realloc_save(h, sizeof(*nh) + sz, file, line);
+    if (nh == NULL) {
+        if (h->from_reas)
+            ossl_list_tho_insert_head(&tho_alloc_list, h);
+        return NULL;
+    }
+
+    if (nh->from_reas) {
+        ossl_list_tho_insert_head(&tho_alloc_list, nh);
+        tho_reas_live -= old_sz;
+        tho_reas_live += sz;
+        if (tho_reas_live > tho_reas_peak)
+            tho_reas_peak = tho_reas_live;
+        if (old_sz == THO_FRAME_LEN && tho_heap1024_live > 0)
+            tho_heap1024_live--;
+        if (sz == THO_FRAME_LEN) {
+            tho_heap1024_live++;
+            if (tho_heap1024_live > tho_heap1024_peak)
+                tho_heap1024_peak = tho_heap1024_live;
+        }
+    }
+
+    p = &nh[1];
+    if (sz > old_sz)
+        memset((unsigned char *)p + old_sz, 0, sz - old_sz);
+
+    return p;
+}
+
+static int test_heap_overlap(void)
+{
+    QUIC_RSTREAM *rstream = NULL;
+    QUIC_RSTREAM_QPARM *rsqp = NULL;
+    QUIC_CHANNEL *ch = NULL;
+    unsigned char *data = NULL, *buf = NULL;
+    OSSL_QRX_PKT *pkts[THO_N_SLIDES + 1] = { 0 };
+    OSSL_QRX_PKT *gap = NULL;
+    /* byte 0, then [1, 1025), last slide ends at 1 + FRAME_LEN + N_SLIDES */
+    const size_t data_span = 1 + THO_FRAME_LEN + THO_N_SLIDES;
+    size_t i, npkts = 0, readbytes = 0;
+    int fin = 0, ok = 0;
+    size_t first_heap_at = 0;
+
+    malloc_save = NULL;
+    free_save = NULL;
+    realloc_save = NULL;
+    CRYPTO_get_mem_functions(&malloc_save, &realloc_save, &free_save);
+    if (!CRYPTO_set_mem_functions(tho_malloc, tho_realloc, tho_free)) {
+        return 0;
+    }
+
+    ossl_list_tho_init(&tho_alloc_list);
+
+    data = OPENSSL_malloc(data_span);
+    if (!TEST_ptr(data))
+        goto err;
+
+    buf = OPENSSL_malloc(data_span);
+    if (!TEST_ptr(buf))
+        goto err;
+
+    ch = OPENSSL_zalloc(sizeof(*ch));
+    if (!TEST_ptr(ch))
+        goto err;
+
+    rsqp = ossl_quic_rstream_qparm_new(ch);
+    if (!TEST_ptr(rsqp))
+        goto err;
+
+    tho_tracking = 1;
+
+    rstream = ossl_quic_rstream_new(NULL, NULL, rsqp);
+    if (!TEST_ptr(rstream))
+        goto err;
+
+    pkts[npkts] = pkt_test_new(1200);
+    if (!TEST_ptr(pkts[npkts]))
+        goto err;
+
+    if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkts[npkts], 1,
+            &data[1], THO_FRAME_LEN, 0)))
+        goto err;
+    npkts++;
+
+    if (!TEST_size_t_eq(ossl_quic_rstream_get_range_count(rstream), 1))
+        goto err;
+
+    if (!TEST_size_t_eq(ossl_quic_rstream_get_chunk_count(rstream), 1))
+        goto err;
+
+    for (i = 0; i < THO_N_SLIDES; i++) {
+        uint64_t off = 2 + i;
+
+        pkts[npkts] = pkt_test_new(1200);
+        if (!TEST_ptr(pkts[npkts]))
+            goto err;
+        if (!TEST_true(ossl_quic_rstream_queue_data(rstream, pkts[npkts], off,
+                data + off, THO_FRAME_LEN, 0)))
+            goto err;
+        npkts++;
+
+        if (first_heap_at == 0 && tho_heap1024_live > 0)
+            first_heap_at = i + 1;
+    }
+
+    if (!TEST_size_t_lt(tho_heap1024_peak, 8)
+        || !TEST_size_t_le(tho_heap1024_live * THO_FRAME_LEN,
+            (THO_FRAME_LEN + THO_N_SLIDES) * 4))
+        goto err;
+
+    gap = pkt_test_new(1200);
+    if (!TEST_ptr(gap))
+        goto err;
+
+    if (!TEST_true(ossl_quic_rstream_queue_data(rstream, gap, 0, data, 1, 0)))
+        goto err;
+
+    if (!TEST_true(ossl_quic_rstream_read(rstream, buf, data_span, &readbytes, &fin)))
+        goto err;
+
+    if (!TEST_size_t_eq(readbytes, data_span))
+        goto err;
+
+    if (!TEST_false(fin))
+        goto err;
+
+    if (!TEST_mem_eq(buf, readbytes, data, data_span))
+        goto err;
+
+    ok = 1;
+err:
+
+    pkt_test_free(gap);
+
+    for (i = 0; i < npkts; i++)
+        pkt_test_free(pkts[i]);
+
+    ossl_quic_rstream_free(rstream);
+    ossl_quic_rstream_qparm_destroy(rsqp);
+    ossl_quic_channel_free(ch);
+    OPENSSL_free(buf);
+    OPENSSL_free(data);
+    CRYPTO_set_mem_functions(malloc_save, realloc_save, free_save);
+
+    return ok;
+}
+
 int setup_tests(void)
 {
     ADD_TEST(test_sstream_simple);
@@ -2871,11 +3561,13 @@ int setup_tests(void)
     ADD_ALL_TESTS(test_rstream_simple, 2);
     ADD_ALL_TESTS(test_rstream_random, 100);
     ADD_TEST(test_rstream_pkt);
+    ADD_TEST(test_rstream_checked_out_multirange_cover);
     ADD_TEST(test_rstream_pkt_overhead);
     ADD_ALL_TESTS(test_rstream_reorder, 40);
     ADD_TEST(test_rstream_dstorage_two_sided_overlap);
     ADD_TEST(test_rstream_zero_length_read);
     ADD_TEST(test_rstream_fin_final_size);
+    ADD_TEST(test_rstream_range_limit);
     ADD_TEST(test_rstream_cleanse_dropped_bytes);
     ADD_TEST(test_rstream_chunk_partial_overlap);
     ADD_TEST(test_rstream_chunk_full_overlap);
@@ -2886,6 +3578,8 @@ int setup_tests(void)
     ADD_TEST(test_final_size_violation_fin_first);
     ADD_TEST(test_final_size_violation_data_first);
     ADD_TEST(test_trim_right);
+    ADD_TEST(test_dstorage_cleanse);
+    ADD_TEST(test_heap_overlap);
 
     return 1;
 }

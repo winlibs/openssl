@@ -274,8 +274,11 @@ static int refcert_cmp(const X509 *refcert,
         return 1;
     ref_issuer = X509_get_issuer_name(refcert);
     ref_serial = X509_get0_serialNumber(refcert);
-    return (ref_issuer == NULL || X509_NAME_cmp(issuer, ref_issuer) == 0)
-        && (ref_serial == NULL || ASN1_INTEGER_cmp(serial, ref_serial) == 0);
+    if (ref_issuer != NULL
+        && (issuer == NULL || X509_NAME_cmp(issuer, ref_issuer) != 0))
+        return 0;
+    return ref_serial == NULL
+        || (serial != NULL && ASN1_INTEGER_cmp(serial, ref_serial) == 0);
 }
 
 /* reset the state that belongs to a transaction */
@@ -345,7 +348,7 @@ static OSSL_CMP_PKISI *process_cert_request(OSSL_CMP_SRV_CTX *srv_ctx,
             STACK_OF(ASN1_UTF8STRING) *strs;
             ASN1_UTF8STRING *str;
             const char *data;
-            int len;
+            size_t len;
 
             if (OBJ_obj2nid(obj) == NID_id_it_certProfile) {
                 if (!OSSL_CMP_ITAV_get0_certProfile(itav, &strs))
@@ -360,7 +363,7 @@ static OSSL_CMP_PKISI *process_cert_request(OSSL_CMP_SRV_CTX *srv_ctx,
                     ERR_raise(ERR_LIB_CMP, ERR_R_PASSED_INVALID_ARGUMENT);
                     return NULL;
                 }
-                if (((len = ASN1_STRING_length(str)) != (int)sizeof("profile1") - 1)
+                if (((len = ASN1_STRING_get_length(str)) != sizeof("profile1") - 1)
                     || memcmp(data, "profile1", len) != 0) {
                     ERR_raise(ERR_LIB_CMP, CMP_R_UNEXPECTED_CERTPROFILE);
                     return NULL;

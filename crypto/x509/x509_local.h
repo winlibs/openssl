@@ -6,6 +6,9 @@
  * in the file LICENSE in the source distribution or at
  * https://www.openssl.org/source/license.html
  */
+#if !defined(OSSL_LIBCRYPTO_X509_X509_LOCAL_H)
+#define OSSL_LIBCRYPTO_X509_X509_LOCAL_H
+
 #include <openssl/safestack.h>
 #include <openssl/x509_vfy.h>
 
@@ -124,10 +127,9 @@ struct x509_lookup_st {
     X509_STORE *store_ctx; /* who owns us */
 };
 
-HT_START_KEY_DEFN(objs_key)
-HT_DEF_KEY_FIELD(xn_canon, unsigned char *)
-HT_DEF_KEY_FIELD(xn_canon_enclen, int)
-HT_END_KEY_DEFN(OBJS_KEY)
+typedef struct {
+    HT_KEY key_header;
+} OBJS_KEY;
 
 /*
  * This is used to hold everything.  It is used for all certificate
@@ -195,3 +197,5 @@ int ossl_x509_check_rfc822(X509 *x, const char *chk, size_t chklen,
     unsigned int flags);
 int ossl_x509_check_smtputf8(X509 *x, const char *chk, size_t chklen,
     unsigned int flags);
+
+#endif /* !defined(OSSL_LIBCRYPTO_X509_X509_LOCAL_H) */

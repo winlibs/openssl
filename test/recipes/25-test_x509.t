@@ -17,7 +17,7 @@ use File::Compare qw/compare_text/;
 
 setup("test_x509");
 
-plan tests => 153;
+plan tests => 160;
 
 # Prevent MSys2 filename munging for arguments that look like file paths but
 # aren't
@@ -242,6 +242,14 @@ cert_contains($sda_cert,
               "localityName",
               1, 'X.509 Subject Directory Attributes');
 
+my $sda_int_cert = srctop_file(@certs, "ext-subjectDirectoryAttributes-integer.pem");
+cert_contains($sda_int_cert,
+              '1\.2\.3\.4: 42 ',
+              1, 'X.509 Subject Directory Attributes INTEGER');
+cert_contains($sda_int_cert,
+              '1\.2\.3\.5: -1 ',
+              1, 'X.509 Subject Directory Attributes negative INTEGER');
+
 my $ass_info_cert = srctop_file(@certs, "ext-associatedInformation.pem");
 cert_contains($ass_info_cert,
               "Steve Brule",
@@ -427,7 +435,7 @@ cert_contains($attr_map_cert,
 # localityName has an INTEGER value here, which was intentional to test the
 # display of non-string values.
 cert_contains($attr_map_cert,
-              "commonName:asdf == localityName:03:3E",
+              "commonName:asdf == localityName:830",
               1, 'X.509 Attribute Mappings');
 
 my $aaa_cert = srctop_file(@certs, "ext-allowedAttributeAssignments.pem");
@@ -491,6 +499,18 @@ SKIP: {
        "error loading unsupported sm2 cert");
 }
 
+# Printing info about a plain cert must not emit anything on stderr.
+subtest "no spurious errors when printing certificate info" => sub {
+    plan tests => 2;
+
+    my $errfile = "x509-print.err";
+    ok(run(app(["openssl", "x509", "-noout", "-serial",
+                "-in", srctop_file(@certs, "ca-cert.pem")],
+               stderr => $errfile)),
+       "x509 -serial succeeds");
+    ok(-z $errfile, "x509 -serial produces no output on stderr");
+};
+
 # 3 tests for -dateopts formats
 ok(run(app(["openssl", "x509", "-noout", "-dates", "-dateopt", "rfc_822",
 	     "-in", srctop_file("test/certs", "ca-cert.pem")])),
@@ -501,6 +521,44 @@ ok(run(app(["openssl", "x509", "-noout", "-dates", "-dateopt", "iso_8601",
 ok(!run(app(["openssl", "x509", "-noout", "-dates", "-dateopt", "invalid_format",
 	     "-in", srctop_file("test/certs", "ca-cert.pem")])),
    "Run with invalid -dateopt format");
+
+# Cover the informational print options that operate on any certificate:
+# -serial, -next_serial, the subject/issuer name hashes and -fingerprint.
+# ca-cert.pem is a stable committed cert, so the expected values are fixed.
+sub x509_print_contains {
+    my ($cert, $pattern, @opts) = @_;
+    my $out = "x509-print.out";
+    run(app(["openssl", "x509", "-in", $cert, "-noout", @opts],
+            stdout => $out));
+    return test_file_contains("x509 @opts", $out, $pattern, 1);
+}
+
+subtest "printing certificate identification info" => sub {
+    plan tests => 9;
+
+    my $idcert = srctop_file(@certs, "ca-cert.pem");
+    # SHA-1 and SHA-256 fingerprints are the digests of the DER encoding.
+    my $sha1_fp = "SHA1 Fingerprint="
+        . "1F:BF:59:FA:EA:EE:B2:9C:1E:27:4C:C2:C4:90:42:40:21:0B:16:C3";
+    my $sha256_fp = "sha256 Fingerprint="
+        . "C8:31:AD:BE:F6:5E:EF:44:71:FE:08:0F:DD:DD:01:4F:9C:7E:9F:0A:"
+        . "74:DF:CA:E9:D0:06:84:57:79:C2:8F:18";
+
+    x509_print_contains($idcert, "^serial=02\\b", "-serial");
+    x509_print_contains($idcert, "^03\\b", "-next_serial"); # serial + 1
+    x509_print_contains($idcert, "^56c899cd\\b", "-subject_hash");
+    x509_print_contains($idcert, "^56c899cd\\b", "-hash"); # -hash is an alias
+    x509_print_contains($idcert, "^8489a545\\b", "-issuer_hash");
+    x509_print_contains($idcert, $sha1_fp, "-fingerprint");
+    x509_print_contains($idcert, $sha256_fp, "-fingerprint", "-sha256");
+
+    SKIP: {
+        skip "MD5 disabled", 2 if disabled("md5");
+
+        x509_print_contains($idcert, "^d74339c5\\b", "-subject_hash_old");
+        x509_print_contains($idcert, "^bec651d6\\b", "-issuer_hash_old");
+    }
+};
 
 my $ca_cert = srctop_file(@certs, "ca-cert.pem");
 my $goodcn2_chain = srctop_file(@certs, "goodcn2-chain.pem");
@@ -549,12 +607,13 @@ ok(!run(app(["openssl", "x509", "-req", "-in", $in_csr, "-signkey", $in_key,
             "-extfile", $invextfile])));
 
 subtest "signing output detection with -key" => sub {
-    plan tests => 5;
+    plan tests => 7;
 
     my $v1_cert = srctop_file("test", "testx509.pem");
     my $with_days_cert = "x509-resigned-with-days.pem";
     my $default_ext_cert = "x509-resigned-with-default-ext.pem";
     my $request = "x509-to-request-with-ext.pem";
+    my $request_der = "x509-to-request.der";
 
     ok(!run(app(["openssl", "x509", "-in", $v1_cert, "-noout",
                  "-days", "1"])),
@@ -570,6 +629,11 @@ subtest "signing output detection with -key" => sub {
                 "-key", $in_key, "-extfile", $cnf,
                 "-extensions", "v3_req", "-out", $request])),
        "accept extension options when signing a request with -key");
+    ok(run(app(["openssl", "x509", "-in", $v1_cert, "-x509toreq",
+                "-key", $in_key, "-outform", "DER", "-out", $request_der])),
+       "generate DER-encoded certificate request with -x509toreq");
+    ok(run(app(["openssl", "req", "-in", $request_der, "-inform", "DER", "-noout"])),
+       "verify generated DER certificate request");
 };
 
 # Tests for issue #16080 (fixed in 1.1.1o)
@@ -592,6 +656,61 @@ ok(get_issuer($b_cert) =~ /CN=ca.example.com/);
 has_version($b_cert, 3);
 has_SKID($b_cert, 1);
 has_AKID($b_cert, 1);
+
+subtest "signing with -sigopt and verifying a CSR with -vfyopt" => sub {
+    plan tests => 6;
+
+    # -sigopt is passed to the signature algorithm; force RSA-PSS padding
+    # and check it ends up in the issued certificate.
+    my $pss_cert = "sigopt-pss.pem";
+    ok(run(app(["openssl", "x509", "-req", "-CAcreateserial",
+                "-CA", $ca_cert, "-CAkey", $ca_key,
+                "-sigopt", "rsa_padding_mode:pss",
+                "-in", $b_csr, "-out", $pss_cert])),
+       "sign cert from CSR with -sigopt rsa_padding_mode:pss");
+    cert_contains($pss_cert, "Signature Algorithm: rsassaPss", 1,
+                  "issued cert is signed with PSS as selected via -sigopt");
+
+    # An unknown -sigopt must abort signing.
+    ok(!run(app(["openssl", "x509", "-req", "-CAcreateserial",
+                 "-CA", $ca_cert, "-CAkey", $ca_key,
+                 "-sigopt", "bogus:1",
+                 "-in", $b_csr, "-out", "sigopt-bogus.pem"])),
+       "an unknown -sigopt makes signing fail");
+
+    # An unknown -vfyopt must abort CSR verification.
+    ok(!run(app(["openssl", "x509", "-req", "-CAcreateserial",
+                 "-CA", $ca_cert, "-CAkey", $ca_key,
+                 "-vfyopt", "bogus:1",
+                 "-in", $b_csr, "-out", "vfyopt-bogus.pem"])),
+       "an unknown -vfyopt makes CSR verification fail");
+
+    SKIP: {
+        skip "SM2 is not supported by this OpenSSL build", 2 if disabled("sm2");
+
+        # -vfyopt is used to verify the CSR self-signature. Sign an SM2 CSR
+        # with a non-default distinguishing id so that the id must be supplied
+        # via -vfyopt for verification to succeed.
+        my $sm2_key = "sm2-vfyopt-key.pem";
+        my $sm2_csr = "sm2-vfyopt.csr";
+        my $distid = "0102030405060708";
+        run(app(["openssl", "req", "-new", "-newkey", "sm2",
+                 "-keyout", $sm2_key, "-out", $sm2_csr, "-nodes",
+                 "-config", $cnf, "-subj", "/CN=SM2",
+                 "-sigopt", "distid:$distid"]));
+
+        ok(run(app(["openssl", "x509", "-req", "-CAcreateserial",
+                    "-CA", $ca_cert, "-CAkey", $ca_key,
+                    "-vfyopt", "distid:$distid",
+                    "-in", $sm2_csr, "-out", "sm2-vfyopt.pem"])),
+           "SM2 CSR verifies when its distid is given via -vfyopt");
+
+        ok(!run(app(["openssl", "x509", "-req", "-CAcreateserial",
+                     "-CA", $ca_cert, "-CAkey", $ca_key,
+                     "-in", $sm2_csr, "-out", "sm2-novfyopt.pem"])),
+           "SM2 CSR fails to verify without the matching -vfyopt distid");
+    }
+};
 
 # Tests for https://github.com/openssl/openssl/issues/10442 (fixed in 1.1.1a)
 # (incorrect default `-CAcreateserial` if `-CA` path has a dot in it)
@@ -734,6 +853,79 @@ ok(!run(app(["openssl", "x509", "-multi", "-checkend",
 ok(!run(app(["openssl", "x509", "-checkend", "60", "-in", $c_key])),
     "Bad parse with -checkend returns non-zero");
 
+# Regression test: -checkend must not report a certificate whose validity
+# times cannot be parsed as "will not expire" with a zero exit status.
+# A certificate that is not yet valid at the check time is not expiring.
+# See https://github.com/openssl/openssl/issues/11772
+subtest "x509 -checkend with invalid or future validity times" => sub {
+    plan tests => 7;
+
+    my $c_der = "c-early.der";
+    my $c_bad_after = "c-bad-notafter.pem";
+    my $c_bad_before = "c-bad-notbefore.pem";
+    my $c_future = "c-future.pem";
+    my $c_mixed = "c-mixed.pem";
+
+    # Overwrite the first digit of the notBefore ($which == 0) or notAfter
+    # ($which == 1) UTCTime of a DER certificate with a non-digit, which
+    # keeps the certificate decodable but makes that time unparsable.
+    sub corrupt_time {
+        my ($in, $out, $which) = @_;
+        my $n = 0;
+
+        open(my $fh, "<:raw", $in) or die;
+        local $/;
+        my $der = <$fh>;
+        close($fh);
+        $der =~ s/(\x17\x0d)(\d)(\d{11}Z)/$n++ == $which ? "$1X$3" : "$1$2$3"/ge
+            or die "no UTCTime found in $in";
+        die "only $n UTCTime(s) found in $in" if $n < 2;
+        open($fh, ">:raw", $out) or die;
+        print {$fh} $der;
+        close($fh);
+        return 1;
+    }
+
+    ok(run(app(["openssl", "x509", "-in", $c_early, "-outform", "DER",
+                "-out", $c_der]))
+       && corrupt_time($c_der, "c-bad-notafter.der", 1)
+       && corrupt_time($c_der, "c-bad-notbefore.der", 0)
+       && run(app(["openssl", "x509", "-inform", "DER",
+                   "-in", "c-bad-notafter.der", "-out", $c_bad_after]))
+       && run(app(["openssl", "x509", "-inform", "DER",
+                   "-in", "c-bad-notbefore.der", "-out", $c_bad_before])),
+       "Create certificates with unparsable validity times");
+
+    ok(!run(app(["openssl", "x509", "-checkend", "60", "-in", $c_bad_after])),
+       "Invalid notAfter with -checkend returns non-zero");
+    ok(!run(app(["openssl", "x509", "-checkend", "60", "-in", $c_bad_before])),
+       "Invalid notBefore with -checkend returns non-zero");
+
+    mkchain($c_late, $c_bad_after);
+    ok(!run(app(["openssl", "x509", "-multi", "-checkend", "60",
+                 "-in", $c_chain])),
+       "Multi cert + invalid notAfter in 2nd cert returns non-zero");
+
+    my $not_before = Time::Piece->gmtime(time() + 2 * 366 * 86400)
+                         ->strftime("%Y%m%d%H%M%SZ");
+    my $not_after = Time::Piece->gmtime(time() + 3 * 366 * 86400)
+                        ->strftime("%Y%m%d%H%M%SZ");
+    ok(run(app(["openssl", "x509", "-new", "-key", $c_key, "-subj",
+                "/CN=FUTURE", "-not_before", $not_before,
+                "-not_after", $not_after, "-out", $c_future])),
+       "Create not yet valid certificate");
+
+    my @out = run(app(["openssl", "x509", "-checkend", "60",
+                       "-in", $c_future]), capture => 1, statusvar => \my $ok);
+    ok($ok && grep(/^Certificate will not expire/, @out),
+       "Not yet valid cert with -checkend returns zero and is reported");
+
+    mkchain($c_future, $c_early);
+    ok(!run(app(["openssl", "x509", "-multi", "-checkend",
+                 $delta_early + 3600, "-in", $c_chain])),
+       "Multi cert + not yet valid 1st + expiring 2nd returns non-zero");
+};
+
 # Regression test: with -multi, a failure on a later certificate must set
 # a failing exit status even after an earlier certificate succeeded, i.e.
 # the per-certificate success status must not leak into the final result.
@@ -748,4 +940,43 @@ subtest "x509 -multi later failure is not masked by earlier success" => sub {
     ok(!run(app(["openssl", "x509", "-multi", "-in", $chain, "-noout",
                  "-checkhost", "www.good.org"])),
        "-multi returns non-zero when a later certificate fails -checkhost");
+};
+
+# Signing using DER-encoded key and CA cert/key inputs,
+# exercising -keyform, -CAform and -CAkeyform
+subtest 'x509 signing with DER -keyform, -CAform and -CAkeyform' => sub {
+    plan tests => 6;
+
+    my $csr = srctop_file(@certs, "x509-check.csr");
+    my $signkey_der = "x509-check-key.der";
+    my $cacert_der = "ca-cert.der";
+    my $cakey_der = "ca-key.der";
+
+    # self-sign the CSR with a DER-encoded signing key
+    ok(run(app(["openssl", "pkey",
+                "-in", srctop_file(@certs, "x509-check-key.pem"),
+                "-outform", "DER", "-out", $signkey_der])),
+       "convert signing key to DER");
+    ok(run(app(["openssl", "x509", "-req", "-in", $csr,
+                "-signkey", $signkey_der, "-keyform", "DER",
+                "-out", "x509-self-der.pem"])),
+       "self-sign CSR with -keyform DER");
+
+    # sign the CSR with a DER-encoded CA cert and CA key
+    ok(run(app(["openssl", "x509",
+                "-in", srctop_file(@certs, "ca-cert.pem"),
+                "-outform", "DER", "-out", $cacert_der])),
+       "convert CA cert to DER");
+    ok(run(app(["openssl", "pkey",
+                "-in", srctop_file(@certs, "ca-key.pem"),
+                "-outform", "DER", "-out", $cakey_der])),
+       "convert CA key to DER");
+    my $caout = "ca-issued-der.pem";
+    ok(run(app(["openssl", "x509", "-req", "-in", $csr,
+                "-CA", $cacert_der, "-CAform", "DER",
+                "-CAkey", $cakey_der, "-CAkeyform", "DER",
+                "-CAcreateserial", "-text", "-out", $caout])),
+       "sign CSR with -CAform DER and -CAkeyform DER");
+    ok(get_issuer($caout) =~ /CN=CA/,
+       "issuer of CA-signed cert matches DER CA cert");
 };

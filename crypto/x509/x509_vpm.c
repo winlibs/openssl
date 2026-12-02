@@ -35,7 +35,7 @@ static X509_BUFFER *buffer_from_bytes(const uint8_t *bytes, size_t length)
 {
     X509_BUFFER *buf;
 
-    if ((buf = OPENSSL_zalloc(sizeof *buf)) != NULL
+    if ((buf = OPENSSL_zalloc(sizeof(*buf))) != NULL
         && (buf->data = OPENSSL_memdup(bytes, length)) != NULL) {
         buf->len = length;
     } else {
@@ -56,7 +56,7 @@ static X509_BUFFER *buffer_from_string(const uint8_t *bytes, size_t length)
     X509_BUFFER *buf, *ret = NULL;
     uint8_t *data = NULL;
 
-    if ((buf = OPENSSL_zalloc(sizeof *buf)) == NULL)
+    if ((buf = OPENSSL_zalloc(sizeof(*buf))) == NULL)
         goto err;
 
     if ((data = (uint8_t *)OPENSSL_strndup((char *)bytes, length)) == NULL)
@@ -78,9 +78,14 @@ err:
     return ret;
 }
 
-static X509_BUFFER *buffer_copy(const X509_BUFFER *b)
+static X509_BUFFER *buffer_copy_bytes(const X509_BUFFER *b)
 {
     return buffer_from_bytes(b->data, b->len);
+}
+
+static X509_BUFFER *buffer_copy_string(const X509_BUFFER *b)
+{
+    return buffer_from_string(b->data, b->len);
 }
 
 static void buffer_free(X509_BUFFER *b)
@@ -91,13 +96,26 @@ static void buffer_free(X509_BUFFER *b)
     OPENSSL_free(b);
 }
 
-static int replace_buffer_stack(STACK_OF(X509_BUFFER) **dest,
+static int replace_buffer_stack_bytes(STACK_OF(X509_BUFFER) **dest,
     STACK_OF(X509_BUFFER) *const *src)
 {
     sk_X509_BUFFER_pop_free(*dest, buffer_free);
     *dest = NULL;
     if (*src != NULL) {
-        *dest = sk_X509_BUFFER_deep_copy(*src, buffer_copy, buffer_free);
+        *dest = sk_X509_BUFFER_deep_copy(*src, buffer_copy_bytes, buffer_free);
+        if (*dest == NULL)
+            return 0;
+    }
+    return 1;
+}
+
+static int replace_buffer_stack_string(STACK_OF(X509_BUFFER) **dest,
+    STACK_OF(X509_BUFFER) *const *src)
+{
+    sk_X509_BUFFER_pop_free(*dest, buffer_free);
+    *dest = NULL;
+    if (*src != NULL) {
+        *dest = sk_X509_BUFFER_deep_copy(*src, buffer_copy_string, buffer_free);
         if (*dest == NULL)
             return 0;
     }
@@ -110,6 +128,8 @@ static int buffer_cmp(const X509_BUFFER *const *a, const X509_BUFFER *const *b)
         return -1;
     if ((*a)->len > (*b)->len)
         return 1;
+    if ((*b)->len == 0)
+        return 0;
     return memcmp((*a)->data, (*b)->data, (*b)->len);
 }
 
@@ -464,25 +484,25 @@ int X509_VERIFY_PARAM_inherit(X509_VERIFY_PARAM *dest,
     x509_verify_param_copy(hostflags, 0);
 
     if (test_x509_verify_param_copy(hosts, NULL)) {
-        if (!replace_buffer_stack(&dest->hosts, &src->hosts))
+        if (!replace_buffer_stack_string(&dest->hosts, &src->hosts))
             return 0;
     }
     x509_verify_param_copy(validate_host, NULL);
 
     if (test_x509_verify_param_copy(ips, NULL)) {
-        if (!replace_buffer_stack(&dest->ips, &src->ips))
+        if (!replace_buffer_stack_bytes(&dest->ips, &src->ips))
             return 0;
     }
     x509_verify_param_copy(validate_ip, NULL);
 
     if (test_x509_verify_param_copy(rfc822s, NULL)) {
-        if (!replace_buffer_stack(&dest->rfc822s, &src->rfc822s))
+        if (!replace_buffer_stack_string(&dest->rfc822s, &src->rfc822s))
             return 0;
     }
     x509_verify_param_copy(validate_rfc822, NULL);
 
     if (test_x509_verify_param_copy(smtputf8s, NULL)) {
-        if (!replace_buffer_stack(&dest->smtputf8s, &src->smtputf8s))
+        if (!replace_buffer_stack_string(&dest->smtputf8s, &src->smtputf8s))
             return 0;
     }
     x509_verify_param_copy(validate_smtputf8, NULL);
@@ -934,7 +954,14 @@ static const X509_VERIFY_PARAM default_table[] = {
         .auth_level = -1,
     },
     {
-        .name = "smime_sign", /* S/MIME sign parameters */
+        .name = "smime_encrypt", /* S/MIME encryption parameters */
+        .purpose = X509_PURPOSE_SMIME_ENCRYPT,
+        .trust = X509_TRUST_EMAIL,
+        .depth = -1,
+        .auth_level = -1,
+    },
+    {
+        .name = "smime_sign", /* S/MIME signature parameters */
         .purpose = X509_PURPOSE_SMIME_SIGN,
         .trust = X509_TRUST_EMAIL,
         .depth = -1,

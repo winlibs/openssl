@@ -1630,7 +1630,7 @@ int EVP_PKEY_up_ref(EVP_PKEY *pkey)
 {
     int i;
 
-    if (CRYPTO_UP_REF(&pkey->references, &i) <= 0)
+    if (!CRYPTO_UP_REF(&pkey->references, &i))
         return 0;
 
     REF_PRINT_COUNT("EVP_PKEY", i, pkey);
@@ -1911,6 +1911,10 @@ void *evp_pkey_export_to_provider(EVP_PKEY *pk, OSSL_LIB_CTX *libctx,
              */
             params[0] = OSSL_PARAM_construct_octet_ptr("legacy-object",
                 &pk->pkey.ptr, sizeof(pk->pkey.ptr));
+            p = params;
+        } else if (propquery != NULL) {
+            params[0] = OSSL_PARAM_construct_utf8_string(
+                OSSL_PKEY_PARAM_PROPERTIES, (char *)propquery, 0);
             p = params;
         }
         keydata = evp_keymgmt_newdata(tmp_keymgmt, p);
@@ -2348,8 +2352,25 @@ int EVP_PKEY_set_params(EVP_PKEY *pkey, OSSL_PARAM params[])
 {
     if (pkey != NULL) {
         if (evp_pkey_is_provided(pkey)) {
+            int ret;
+
+            /* Without a set_params method the key cannot change */
+            if (pkey->keymgmt->set_params == NULL)
+                return 1;
+
+            ret = evp_keymgmt_set_params(pkey->keymgmt, pkey->keydata, params);
+
+            /*
+             * Increment the dirty count after the key has changed, under
+             * the lock the export code uses.  An export that read the key
+             * before or during the change carries an older count, so it
+             * is never used as current.
+             */
+            if (!CRYPTO_THREAD_write_lock(pkey->lock))
+                return 0;
             pkey->dirty_cnt++;
-            return evp_keymgmt_set_params(pkey->keymgmt, pkey->keydata, params);
+            CRYPTO_THREAD_unlock(pkey->lock);
+            return ret;
         }
 #ifndef FIPS_MODULE
         /*
@@ -2405,13 +2426,10 @@ int EVP_PKEY_get_ec_point_conv_form(const EVP_PKEY *pkey)
         /* Might work through the legacy route */
         const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(pkey);
 
-        if (ec == NULL)
-            return 0;
-
-        return EC_KEY_get_conv_form(ec);
-#else
-        return 0;
+        if (ec != NULL)
+            return EC_KEY_get_conv_form(ec);
 #endif
+        return 0;
     }
 
     if (!EVP_PKEY_get_utf8_string_param(pkey,
